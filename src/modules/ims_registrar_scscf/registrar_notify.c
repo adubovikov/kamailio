@@ -2004,28 +2004,32 @@ static void process_xml_for_contact_params(str *buf, ucontact_t *c)
 
 /**
  * Append the pub-gruu and temp-gruu elements (RFC 5628) of active contact c
- * of public identity impu, if GRUUs were assigned to it (3GPP TS 24.229,
- * subclause 5.4.2.1.2).
+ * of the registration of r, if GRUUs were assigned to it (3GPP TS 24.229
+ * 5.4.2.1.2). A tel URI gets the GRUUs of its alias SIP URI.
  */
-static void process_xml_for_contact_gruu(str *buf, str *impu, ucontact_t *c)
+static void process_xml_for_contact_gruu(
+		str *buf, impurecord_t *r, ucontact_t *c)
 {
-	char gruu_buf[GRUU_TEMP_MAX];
-	str instance, gruu;
+	char gruu_buf[GRUU_URI_MAX];
+	str impu, instance, gruu;
 
+	/* emergency registrations are not reported (TS 24.229 5.4.2.1.2,
+	 * NOTE 4) */
 	if(!reg_gruu_enabled || !(c->flags & UL_CONTACT_GRUU)
-			|| !gruu_impu_allowed(impu)
-			|| gruu_contact_instance(c, &instance) < 0)
+			|| gruu_contact_instance(c, &instance) < 0 || gruu_contact_is_sos(c)
+			|| gruu_impu_for(r, 0, &impu) < 0)
 		return;
 
 	gruu.s = gruu_buf;
-	gruu.len = gruu_print_public(gruu_buf, sizeof(gruu_buf), impu, &instance);
+	gruu.len =
+			gruu_print_public(gruu_buf, sizeof(gruu_buf), &impu, &instance, 0);
 	if(gruu.len < 0)
 		return;
 	reginfo_append(buf, &pub_gruu_s);
 	reginfo_append(buf, &gruu);
 	reginfo_append(buf, &pub_gruu_e);
 
-	gruu.len = gruu_print_temp(gruu_buf, sizeof(gruu_buf), impu, &instance, c);
+	gruu.len = gruu_print_temp(gruu_buf, sizeof(gruu_buf), &impu, &instance, c);
 	if(gruu.len < 0)
 		return;
 	reginfo_append(buf, &temp_gruu_s);
@@ -2054,7 +2058,7 @@ static void process_xml_for_explit_dereg_contact(
 	reginfo_append(buf, &contact_e);
 }
 
-static void process_xml_for_contact(str *buf, str *impu, ucontact_t *ptr)
+static void process_xml_for_contact(str *buf, impurecord_t *r, ucontact_t *ptr)
 {
 	int expires;
 
@@ -2096,7 +2100,7 @@ static void process_xml_for_contact(str *buf, str *impu, ucontact_t *ptr)
 
 	process_xml_for_contact_params(buf, ptr);
 	if(expires > 0)
-		process_xml_for_contact_gruu(buf, impu, ptr);
+		process_xml_for_contact_gruu(buf, r, ptr);
 	reginfo_append(buf, &contact_e);
 }
 
@@ -2260,7 +2264,7 @@ str generate_reginfo_full(udomain_t *_t, str *impu_list, int num_impus,
 
 			ul.lock_contact_slot_i(ptr->sl);
 
-			process_xml_for_contact(&buf, &r->public_identity, ptr);
+			process_xml_for_contact(&buf, r, ptr);
 
 			if(ptr->state == CONTACT_EXPIRE_PENDING_NOTIFY
 					&& num_pending_notify_contacts
@@ -2435,7 +2439,7 @@ str get_reginfo_partial(impurecord_t *r, ucontact_t *c, int event_type,
 
 			process_xml_for_contact_params(&buf, c);
 			if(expires > 0)
-				process_xml_for_contact_gruu(&buf, &r->public_identity, c);
+				process_xml_for_contact_gruu(&buf, r, c);
 
 			reginfo_append(&buf, &contact_e);
 			reginfo_append(&buf, &registration_e);

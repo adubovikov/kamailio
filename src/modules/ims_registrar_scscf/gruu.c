@@ -29,6 +29,7 @@
 
 #include <string.h>
 #include <strings.h>
+#include <ctype.h>
 #include <stdint.h>
 
 #include "../../core/dprint.h"
@@ -55,7 +56,15 @@
 
 static str gr_param = str_init(";gr");
 static str gr_param_value = str_init(";gr=");
+static str sos_param = str_init(";sos");
 static str sip_instance_param = str_init("+sip.instance");
+
+/* "urn:uuid:" and 36 characters */
+#define GRUU_UUID_URN_LEN 45
+
+/* name space UUID for public GRUUs of IMEI/MEID instance IDs */
+static unsigned char gruu_imei_ns[16];
+static int gruu_imei_ns_set = 0;
 
 static unsigned char gruu_mac_key[GRUU_KEY_LEN];
 static rijndael_ctx gruu_enc_ctx;
@@ -104,6 +113,40 @@ static void gruu_derive(const char *label, unsigned char *secret,
 	sr_SHA256_Final(out, &ctx);
 }
 
+static int hexval(char c);
+
+/* parse a UUID "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx", optionally with a
+ * "urn:uuid:" prefix */
+static int gruu_parse_uuid(str *in, unsigned char *out)
+{
+	str u = *in;
+	int i, n = 0, hi = -1, v;
+
+	if(u.len > 9 && strncasecmp(u.s, "urn:uuid:", 9) == 0) {
+		u.s += 9;
+		u.len -= 9;
+	}
+	if(u.len != 36)
+		return -1;
+	for(i = 0; i < u.len; i++) {
+		if(i == 8 || i == 13 || i == 18 || i == 23) {
+			if(u.s[i] != '-')
+				return -1;
+			continue;
+		}
+		v = hexval(u.s[i]);
+		if(v < 0)
+			return -1;
+		if(hi < 0) {
+			hi = v;
+		} else {
+			out[n++] = (hi << 4) | v;
+			hi = -1;
+		}
+	}
+	return n == 16 ? 0 : -1;
+}
+
 int gruu_init(void)
 {
 	unsigned char secret[GRUU_KEY_LEN];
@@ -127,6 +170,22 @@ int gruu_init(void)
 		}
 		s = secret;
 		s_len = GRUU_KEY_LEN;
+	}
+
+	if(reg_gruu_imei_namespace.s && reg_gruu_imei_namespace.len > 0) {
+		if(gruu_parse_uuid(&reg_gruu_imei_namespace, gruu_imei_ns) < 0) {
+			LM_ERR("gruu_imei_namespace [%.*s] is not a UUID\n",
+					reg_gruu_imei_namespace.len, reg_gruu_imei_namespace.s);
+			return -1;
+		}
+		gruu_imei_ns_set = 1;
+	} else {
+		LM_WARN("gruu_imei_namespace is not set - public GRUUs of IMEI and "
+				"MEID based instance IDs carry the instance ID as it is\n");
+	}
+	if(reg_temp_gruu_prefix.len > GRUU_PREFIX_MAX) {
+		LM_ERR("temp_gruu_prefix is longer than %d\n", GRUU_PREFIX_MAX);
+		return -1;
 	}
 
 	gruu_derive("ims-gruu-mac", s, s_len, gruu_mac_key);
@@ -160,9 +219,10 @@ int gruu_requested(struct sip_msg *msg)
 	return 0;
 }
 
-/* characters allowed in the "gr" URI parameter value without escaping;
- * '&' is left out too, so the GRUU can be put in reginfo XML as it is */
-static int gruu_instance_char(char c)
+/* characters left as they are in the "gr" URI parameter value: RFC 3261
+ * unreserved and param-unreserved characters, except '&', so the GRUU can
+ * also be put in reginfo XML as it is. All others are escaped. */
+static int gruu_gr_char(char c)
 {
 	if((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 			|| (c >= '0' && c <= '9'))
@@ -183,7 +243,6 @@ static int gruu_instance_char(char c)
 		case ':':
 		case '+':
 		case '$':
-		case '%':
 			return 1;
 	}
 	return 0;
@@ -193,7 +252,6 @@ int gruu_contact_instance(ucontact_t *c, str *instance)
 {
 	param_t *p;
 	str v;
-	int i;
 
 	for(p = c->params; p; p = p->next) {
 		if(p->name.len == sip_instance_param.len
@@ -215,14 +273,25 @@ int gruu_contact_instance(ucontact_t *c, str *instance)
 	}
 	if(v.len <= 0 || v.len > GRUU_INSTANCE_MAX)
 		return -1;
-	for(i = 0; i < v.len; i++) {
-		if(!gruu_instance_char(v.s[i])) {
-			LM_DBG("instance ID [%.*s] of [%.*s] cannot be used in a GRUU\n",
-					v.len, v.s, c->c.len, c->c.s);
-			return -1;
-		}
-	}
 	*instance = v;
+	return 0;
+}
+
+int gruu_contact_is_sos(ucontact_t *c)
+{
+	char *p, *end;
+
+	/* a "sos" URI parameter marks an emergency registration */
+	end = c->c.s + c->c.len;
+	for(p = c->c.s; p + 4 <= end; p++) {
+		if(*p == '?')
+			break;
+		if(*p != ';' || strncasecmp(p + 1, "sos", 3) != 0)
+			continue;
+		if(p + 4 == end || p[4] == ';' || p[4] == '?' || p[4] == '>'
+				|| p[4] == '=')
+			return 1;
+	}
 	return 0;
 }
 
@@ -238,16 +307,220 @@ int gruu_impu_allowed(str *impu)
 	return 0;
 }
 
-int gruu_print_public(char *buf, int max, str *impu, str *instance)
+/* the first SIP URI identity of a service profile that has impu, or of the
+ * whole subscription when impu is NULL; barred identities are skipped when
+ * skip_barred is set */
+static int gruu_find_sip_identity(
+		ims_subscription *s, str *impu, int skip_barred, str *out)
 {
-	int len;
+	ims_public_identity *id;
+	int i, j, k, in_profile;
 
-	len = impu->len + gr_param_value.len + instance->len;
+	if(!s)
+		return -1;
+	for(i = 0; i < s->service_profiles_cnt; i++) {
+		in_profile = (impu == NULL);
+		for(j = 0;
+				!in_profile && j < s->service_profiles[i].public_identities_cnt;
+				j++) {
+			id = &s->service_profiles[i].public_identities[j];
+			in_profile =
+					id->public_identity.len == impu->len
+					&& strncasecmp(id->public_identity.s, impu->s, impu->len)
+							   == 0;
+		}
+		if(!in_profile)
+			continue;
+		for(k = 0; k < s->service_profiles[i].public_identities_cnt; k++) {
+			id = &s->service_profiles[i].public_identities[k];
+			if(skip_barred && id->barring)
+				continue;
+			if(gruu_impu_allowed(&id->public_identity)) {
+				*out = id->public_identity;
+				return 0;
+			}
+		}
+	}
+	return -1;
+}
+
+int gruu_impu_for(impurecord_t *r, int reply, str *impu)
+{
+	/* 200 OK to REGISTER: a barred public identity from the To header gets
+	 * the GRUUs of the default public identity (TS 24.229 5.4.7A.2 and
+	 * 5.4.7A.3), the first not barred one, as in P-Associated-URI */
+	if(reply && r->barring)
+		return gruu_find_sip_identity(r->s, NULL, 1, impu);
+	if(gruu_impu_allowed(&r->public_identity)) {
+		*impu = r->public_identity;
+		return 0;
+	}
+	/* a tel URI gets the GRUUs of its alias SIP URI (TS 24.229
+	 * 5.4.2.1.2): a SIP URI in the same service profile */
+	if(gruu_find_sip_identity(r->s, &r->public_identity, 1, impu) == 0)
+		return 0;
+	return gruu_find_sip_identity(r->s, &r->public_identity, 0, impu);
+}
+
+/* the IMEI (RFC 7254) or MEID (RFC 8464) URN name for the name-based UUID
+ * of TS 24.229 5.4.7A.2: TAC and SNR, or manufacturer code and serial
+ * number. 0 and the name in buf if the instance ID is such a URN. */
+static int gruu_device_name(str *instance, char *buf, int max, int *len)
+{
+	static str imei = str_init("urn:gsma:imei:");
+	static str meid = str_init("urn:3gpp2:meid:");
+	char *p, *end, *dash;
+	int is_imei, a_len, b_len;
+
+	if(instance->len > imei.len
+			&& strncasecmp(instance->s, imei.s, imei.len) == 0) {
+		is_imei = 1;
+		p = instance->s + imei.len;
+	} else if(instance->len > meid.len
+			  && strncasecmp(instance->s, meid.s, meid.len) == 0) {
+		is_imei = 0;
+		p = instance->s + meid.len;
+	} else {
+		return -1;
+	}
+	end = instance->s + instance->len;
+	dash = memchr(p, '-', end - p);
+	if(!dash)
+		return -1;
+	a_len = dash - p;
+	for(b_len = 0; dash + 1 + b_len < end; b_len++) {
+		char ch = dash[1 + b_len];
+		if(ch == '-' || ch == ';')
+			break;
+	}
+	/* IMEI: 8 digit TAC, 6 digit SNR; MEID: 8 hex digit manufacturer
+	 * code, 6 hex digit serial number */
+	if(a_len != 8 || b_len != 6 || a_len + b_len > max)
+		return -1;
+	if(is_imei) {
+		int i;
+		for(i = 0; i < a_len; i++)
+			if(p[i] < '0' || p[i] > '9')
+				return -1;
+		for(i = 0; i < b_len; i++)
+			if(dash[1 + i] < '0' || dash[1 + i] > '9')
+				return -1;
+	}
+	memcpy(buf, p, a_len);
+	memcpy(buf + a_len, dash + 1, b_len);
+	*len = a_len + b_len;
+	return 0;
+}
+
+static const char hexdig[] = "0123456789abcdef";
+
+int gruu_gr_value(str *instance, char *buf, int max)
+{
+	SHA1_CTX ctx;
+	unsigned char h[SHA1_DIGEST_LENGTH];
+	char name[16];
+	int name_len, i, o;
+	char *p;
+
+	if(gruu_imei_ns_set
+			&& gruu_device_name(instance, name, sizeof(name), &name_len) == 0) {
+		/* name-based UUID with SHA-1 (RFC 9562 version 5) */
+		if(max < GRUU_UUID_URN_LEN)
+			return -1;
+		sr_SHA1_Init(&ctx);
+		sr_SHA1_Update(&ctx, gruu_imei_ns, sizeof(gruu_imei_ns));
+		sr_SHA1_Update(&ctx, (const uint8_t *)name, name_len);
+		sr_SHA1_Final(h, &ctx);
+		h[6] = (h[6] & 0x0f) | 0x50;
+		h[8] = (h[8] & 0x3f) | 0x80;
+		memcpy(buf, "urn:uuid:", 9);
+		p = buf + 9;
+		for(i = 0; i < 16; i++) {
+			if(i == 4 || i == 6 || i == 8 || i == 10)
+				*p++ = '-';
+			*p++ = hexdig[h[i] >> 4];
+			*p++ = hexdig[h[i] & 0x0f];
+		}
+		return p - buf;
+	}
+
+	/* a copy of the instance ID, escaped as in RFC 3261 */
+	for(i = 0, o = 0; i < instance->len; i++) {
+		if(gruu_gr_char(instance->s[i])) {
+			if(o + 1 > max)
+				return -1;
+			buf[o++] = instance->s[i];
+		} else {
+			if(o + 3 > max)
+				return -1;
+			buf[o++] = '%';
+			buf[o++] = "0123456789ABCDEF"[(unsigned char)instance->s[i] >> 4];
+			buf[o++] = "0123456789ABCDEF"[instance->s[i] & 0x0f];
+		}
+	}
+	return o;
+}
+
+static int hexval(char c)
+{
+	if(c >= '0' && c <= '9')
+		return c - '0';
+	if(c >= 'a' && c <= 'f')
+		return c - 'a' + 10;
+	if(c >= 'A' && c <= 'F')
+		return c - 'A' + 10;
+	return -1;
+}
+
+/* next character of an escaped string, unescaped */
+static int unesc_next(str *s, int *i)
+{
+	int a, b;
+
+	if(s->s[*i] == '%' && *i + 2 < s->len && (a = hexval(s->s[*i + 1])) >= 0
+			&& (b = hexval(s->s[*i + 2])) >= 0) {
+		*i += 3;
+		return (a << 4) | b;
+	}
+	return (unsigned char)s->s[(*i)++];
+}
+
+/* compare two "gr" values after unescaping, ignoring case: the instance
+ * IDs used in IMS (urn:uuid, urn:gsma:imei) are case-insensitive */
+static int gruu_gr_equal(str *a, str *b)
+{
+	int i = 0, j = 0, x, y;
+
+	while(i < a->len && j < b->len) {
+		x = unesc_next(a, &i);
+		y = unesc_next(b, &j);
+		if(x != y && tolower(x) != tolower(y))
+			return 0;
+	}
+	return i == a->len && j == b->len;
+}
+
+int gruu_print_public(char *buf, int max, str *impu, str *instance, int sos)
+{
+	int len, gr_len;
+
+	len = impu->len + gr_param_value.len;
 	if(len > max)
 		return -1;
 	memcpy(buf, impu->s, impu->len);
 	memcpy(buf + impu->len, gr_param_value.s, gr_param_value.len);
-	memcpy(buf + impu->len + gr_param_value.len, instance->s, instance->len);
+	gr_len = gruu_gr_value(instance, buf + len, max - len);
+	if(gr_len < 0)
+		return -1;
+	len += gr_len;
+	if(sos) {
+		/* TS 24.229 5.4.8.2: the public GRUU of an emergency registration
+		 * carries the "sos" URI parameter */
+		if(len + sos_param.len > max)
+			return -1;
+		memcpy(buf + len, sos_param.s, sos_param.len);
+		len += sos_param.len;
+	}
 	return len;
 }
 
@@ -416,12 +689,17 @@ int gruu_print_temp(char *buf, int max, str *impu, str *instance, ucontact_t *c)
 	pt_len += pad;
 	aes_cbc_encrypt(&gruu_enc_ctx, iv, pt, pt_len);
 
-	len = scheme.len + GRUU_TOKEN_MAX + 1 + host.len + gr_param.len;
+	len = scheme.len + reg_temp_gruu_prefix.len + GRUU_TOKEN_MAX + 1 + host.len
+		  + gr_param.len;
 	if(len > max)
 		return -1;
 	p = buf;
 	memcpy(p, scheme.s, scheme.len);
 	p += scheme.len;
+	if(reg_temp_gruu_prefix.len > 0) {
+		memcpy(p, reg_temp_gruu_prefix.s, reg_temp_gruu_prefix.len);
+		p += reg_temp_gruu_prefix.len;
+	}
 	p += b64url_enc(raw, GRUU_IV_LEN + pt_len, p);
 	*p++ = '@';
 	memcpy(p, host.s, host.len);
@@ -448,9 +726,23 @@ int gruu_temp_decode(str *user, gruu_temp_t *t)
 	unsigned char *pt;
 	int raw_len, pt_len, pad, i;
 
-	if(!user || user->len <= 0 || user->len > GRUU_TOKEN_MAX)
+	str tok;
+
+	if(!user || user->len <= 0)
 		return -1;
-	raw_len = b64url_dec(user->s, user->len, raw, sizeof(raw32));
+	tok = *user;
+	if(reg_temp_gruu_prefix.len > 0) {
+		if(tok.len <= reg_temp_gruu_prefix.len
+				|| memcmp(tok.s, reg_temp_gruu_prefix.s,
+						   reg_temp_gruu_prefix.len)
+						   != 0)
+			return -1;
+		tok.s += reg_temp_gruu_prefix.len;
+		tok.len -= reg_temp_gruu_prefix.len;
+	}
+	if(tok.len > GRUU_TOKEN_MAX)
+		return -1;
+	raw_len = b64url_dec(tok.s, tok.len, raw, sizeof(raw32));
 	if(raw_len < GRUU_IV_LEN + GRUU_BLOCK
 			|| (raw_len - GRUU_IV_LEN) % GRUU_BLOCK != 0)
 		return -1;
@@ -498,12 +790,16 @@ int gruu_temp_match(gruu_temp_t *t, str *instance, ucontact_t *c)
 	return d == 0;
 }
 
-int gruu_public_match(str *gr_instance, ucontact_t *c)
+int gruu_public_match(str *gr, ucontact_t *c)
 {
-	str instance;
+	str instance, value;
+	char buf[GRUU_URI_MAX];
 
 	if(gruu_contact_instance(c, &instance) < 0)
 		return 0;
-	return instance.len == gr_instance->len
-		   && strncasecmp(instance.s, gr_instance->s, instance.len) == 0;
+	value.s = buf;
+	value.len = gruu_gr_value(&instance, buf, sizeof(buf));
+	if(value.len < 0)
+		return 0;
+	return gruu_gr_equal(gr, &value);
 }

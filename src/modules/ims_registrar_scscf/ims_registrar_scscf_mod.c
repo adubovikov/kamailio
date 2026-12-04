@@ -167,6 +167,9 @@ AAAMessage *callback_cdp_request(AAAMessage *request, void *param);
 int reg_gruu_enabled = 1; /*!< assign GRUUs (RFC 5627) to registered bindings */
 str reg_gruu_secret = STR_NULL;		 /*!< key material for temporary GRUUs */
 str reg_temp_gruu_domain = STR_NULL; /*!< domain part of temporary GRUUs */
+str reg_temp_gruu_prefix = STR_NULL; /*!< user part prefix of temporary GRUUs */
+str reg_gruu_imei_namespace =
+		STR_NULL; /*!< name space UUID for IMEI/MEID based public GRUUs */
 
 int tcp_persistent_flag = -1; /*!< if the TCP connection should be kept open */
 int method_filtering =
@@ -351,6 +354,8 @@ static param_export_t params[] = {
 	{"gruu_enabled", PARAM_INT, &reg_gruu_enabled},
 	{"gruu_secret", PARAM_STR, &reg_gruu_secret},
 	{"temp_gruu_domain", PARAM_STR, &reg_temp_gruu_domain},
+	{"temp_gruu_prefix", PARAM_STR, &reg_temp_gruu_prefix},
+	{"gruu_imei_namespace", PARAM_STR, &reg_gruu_imei_namespace},
 	{0, 0, 0}
 };
 
