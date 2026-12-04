@@ -424,10 +424,6 @@ static int mod_init(void)
 		return -1;
 	}
 
-	if(gruu_init() < 0) {
-		LM_ERR("failed to initialize GRUU support\n");
-		return -1;
-	}
 
 	memcpy(scscf_serviceroute_uri_str.s, orig_prefix.s, orig_prefix.len);
 	scscf_serviceroute_uri_str.len = orig_prefix.len;
@@ -569,6 +565,14 @@ static int mod_init(void)
 	if(bind_usrloc(&ul) < 0) {
 		return -1;
 	}
+
+	if(gruu_init() < 0) {
+		LM_ERR("failed to initialize GRUU support\n");
+		return -1;
+	}
+	/* let usrloc link dialogs with a GRUU Contact to their binding */
+	if(reg_gruu_enabled)
+		ul.set_gruu_match(gruu_uri_match);
 
 	/*Register for callback of URECORD being deleted - so we can send a SAR*/
 

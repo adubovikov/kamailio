@@ -139,4 +139,8 @@ int gruu_temp_match(gruu_temp_t *t, str *instance, ucontact_t *c);
  * targets */
 int gruu_public_match(str *gr, ucontact_t *c);
 
+/*! \brief 1 if uri (a URI or name-addr) is a public or temporary GRUU of
+ * contact c; given to ims_usrloc_scscf to link dialogs to bindings */
+int gruu_uri_match(str *uri, ucontact_t *c);
+
 #endif /* IMS_REG_SCSCF_GRUU_H */

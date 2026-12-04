@@ -803,3 +803,37 @@ int gruu_public_match(str *gr, ucontact_t *c)
 		return 0;
 	return gruu_gr_equal(gr, &value);
 }
+
+int gruu_uri_match(str *uri, ucontact_t *c)
+{
+	struct sip_uri puri;
+	gruu_temp_t t;
+	str u, instance;
+	char *p;
+
+	if(!uri || uri->len <= 0)
+		return 0;
+	u = *uri;
+	/* a name-addr: keep only the URI */
+	p = memchr(u.s, '<', u.len);
+	if(p) {
+		u.len -= p + 1 - u.s;
+		u.s = p + 1;
+		p = memchr(u.s, '>', u.len);
+		if(p)
+			u.len = p - u.s;
+	}
+	if(parse_uri(u.s, u.len, &puri) < 0)
+		return 0;
+
+	switch(gruu_uri_type(&puri)) {
+		case GRUU_PUBLIC:
+			return gruu_public_match(&puri.gr_val, c);
+		case GRUU_TEMPORARY:
+			if(gruu_temp_decode(&puri.user, &t) < 0
+					|| gruu_contact_instance(c, &instance) < 0)
+				return 0;
+			return gruu_temp_match(&t, &instance, c);
+	}
+	return 0;
+}
