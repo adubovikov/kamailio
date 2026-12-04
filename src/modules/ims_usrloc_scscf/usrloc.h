@@ -350,6 +350,11 @@ typedef struct impu_contact
 	struct impu_contact *prev;
 } impu_contact_t;
 
+/*! \brief ucontact_t flags */
+/*! the binding was registered with "Supported: gruu" (RFC 5627), so GRUUs
+ * were assigned to it */
+#define UL_CONTACT_GRUU (1 << 0)
+
 /*! \brief Main structure for handling of registered Contact data */
 typedef struct ucontact
 {
