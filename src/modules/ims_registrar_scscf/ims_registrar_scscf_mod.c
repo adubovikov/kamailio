@@ -63,6 +63,7 @@
 #include "save.h"
 #include "api.h"
 #include "lookup.h"
+#include "gruu.h"
 #include "regpv.h"
 #include "reply.h"
 #include "ims_registrar_scscf_mod.h"
@@ -144,6 +145,7 @@ static int w_assign_server(struct sip_msg *_m, char *_route, char *_d,
 static int w_lookup(struct sip_msg *_m, char *_d, char *_p2);
 static int w_lookup_ue_type(struct sip_msg *_m, char *_d, char *_p2);
 static int w_lookup_path_to_contact(struct sip_msg *_m, char *contact_uri);
+static int w_resolve_gruu(struct sip_msg *_m, char *_d, char *_p2);
 
 /*! \brief Fixup functions */
 static int domain_fixup(void **param, int param_no);
@@ -161,6 +163,10 @@ static int fetchc_fixup_free(void **param, int param_no);
 static int add_sock_hdr(struct sip_msg *msg, char *str, char *foo);
 
 AAAMessage *callback_cdp_request(AAAMessage *request, void *param);
+
+int reg_gruu_enabled = 1; /*!< assign GRUUs (RFC 5627) to registered bindings */
+str reg_gruu_secret = STR_NULL;		 /*!< key material for temporary GRUUs */
+str reg_temp_gruu_domain = STR_NULL; /*!< domain part of temporary GRUUs */
 
 int tcp_persistent_flag = -1; /*!< if the TCP connection should be kept open */
 int method_filtering =
@@ -259,6 +265,8 @@ static cmd_export_t cmds[] = {
 			REQUEST_ROUTE | FAILURE_ROUTE},
 	{"lookup_path_to_contact", (cmd_function)w_lookup_path_to_contact, 1, fixup_var_str_12, fixup_free_fparam_all,
 			REQUEST_ROUTE},
+	{"resolve_gruu", (cmd_function)w_resolve_gruu, 1, domain_fixup, 0,
+			REQUEST_ROUTE | FAILURE_ROUTE},
 	{"term_impu_registered", (cmd_function)term_impu_registered, 1, domain_fixup, 0,
 			REQUEST_ROUTE | FAILURE_ROUTE},
 	{"term_impu_has_contact", (cmd_function)term_impu_has_contact, 1, domain_fixup, 0,
@@ -340,6 +348,9 @@ static param_export_t params[] = {
 	{"notification_processes", PARAM_INT, &notification_processes},
 	{"send_vs_callid_avp", PARAM_INT, &send_vs_callid_avp},
 	{"skip_multiple_bindings_on_reg_resp", PARAM_INT, &skip_multiple_bindings_on_reg_resp},
+	{"gruu_enabled", PARAM_INT, &reg_gruu_enabled},
+	{"gruu_secret", PARAM_STR, &reg_gruu_secret},
+	{"temp_gruu_domain", PARAM_STR, &reg_temp_gruu_domain},
 	{0, 0, 0}
 };
 
@@ -405,6 +416,11 @@ static int mod_init(void)
 	if(contact_expires_buffer_percentage < 0
 			|| contact_expires_buffer_percentage > 90) {
 		LM_ERR("contact expires percentage not valid, must be >0 and <=90");
+		return -1;
+	}
+
+	if(gruu_init() < 0) {
+		LM_ERR("failed to initialize GRUU support\n");
 		return -1;
 	}
 
@@ -758,6 +774,11 @@ static int w_lookup(struct sip_msg *_m, char *_d, char *_p2)
 static int w_lookup_ue_type(struct sip_msg *_m, char *_d, char *_p2)
 {
 	return lookup(_m, (udomain_t *)_d, _p2);
+}
+
+static int w_resolve_gruu(struct sip_msg *_m, char *_d, char *_p2)
+{
+	return resolve_gruu(_m, (udomain_t *)_d);
 }
 
 static int domain_fixup(void **param, int param_no)

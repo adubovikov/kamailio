@@ -44,6 +44,59 @@ modparam("pua", "check_remote_contact", 0)
   </section>
 
   <section>
+    <title>GRUU Support</title>
+
+    <para>Globally Routable User Agent URIs (GRUU, RFC 5627) are assigned as
+    described in 3GPP TS 24.229 subclause 5.4.7A. When a REGISTER carries
+    <quote>Supported: gruu</quote>, every binding with a
+    <quote>+sip.instance</quote> Contact parameter gets a public and a
+    temporary GRUU for each SIP URI public user identity of the registration.
+    They are returned in the <quote>pub-gruu</quote> and
+    <quote>temp-gruu</quote> Contact parameters of the 200 OK to the REGISTER
+    (for the public identity in its To header) and in the
+    <quote>pub-gruu</quote> and <quote>temp-gruu</quote> elements of the
+    registration event package (RFC 5628) for all the public identities of
+    the implicit registration set. A tel URI public identity gets no
+    GRUU.</para>
+
+    <para>The public GRUU is the public user identity with a
+    <quote>gr</quote> URI parameter carrying the instance ID, for example
+    <quote>sip:alice@ims.example.org;gr=urn:gsma:imei:35209900-176148-0</quote>.</para>
+
+    <para>The temporary GRUU is <quote>sip:token@domain;gr</quote>. The
+    token holds the public user identity and the CSeq of the REGISTER,
+    encrypted with AES-128, and a synthetic IV: an HMAC-SHA256 over the public
+    identity, the instance ID, the Call-ID and the CSeq. Nothing is stored for
+    it and no database schema change is needed. Each REGISTER gets a new
+    temporary GRUU, and all the temporary GRUUs of a binding stay valid as
+    long as the binding is registered with the same Call-ID (RFC 5627
+    section 5.3). They stop being valid when the binding is removed or is
+    registered again with a new Call-ID. The keys are derived from
+    <varname>gruu_secret</varname>; set it to keep temporary GRUUs valid
+    across a restart and to share them between S-CSCFs using the same
+    database.</para>
+
+    <para><function>lookup()</function> only selects the binding(s) of the
+    instance a GRUU in the Request-URI targets. A temporary GRUU does not
+    contain the public user identity in clear, so functions that take the
+    public identity from the Request-URI, for example the matching of
+    terminating initial filter criteria, need
+    <function>resolve_gruu()</function> to be called first. Requests to a
+    temporary GRUU must also reach the S-CSCF that issued it, without a
+    location query at the HSS: set <varname>temp_gruu_domain</varname> to a
+    domain routed to this S-CSCF, or let the I-CSCF route such requests
+    (a Request-URI with a <quote>gr</quote> parameter without a value) to
+    it. A public GRUU is routed like its public user identity, since the
+    I-CSCF ignores the URI parameters for the location query.</para>
+
+    <para>Whether a binding asked for GRUUs is kept in memory only. After a
+    restart with <varname>db_mode</varname> enabled, the reg-event
+    notifications list the GRUUs of a restored binding again after its next
+    re-registration. <function>lookup()</function> and
+    <function>resolve_gruu()</function> are not affected.</para>
+  </section>
+
+  <section>
     <title>Dependencies</title>
 
     <section>
@@ -532,6 +585,65 @@ modparam("ims_registrar_scscf", "scscf_restoration_info_enabled", 1)
       </example>
     </section>
 
+    <section>
+      <title>gruu_enabled (int)</title>
+
+      <para>If set to 1, GRUUs are assigned to bindings registered with
+      <quote>Supported: gruu</quote> and a <quote>+sip.instance</quote>
+      Contact parameter, and <function>lookup()</function> handles a GRUU in
+      the Request-URI. See the GRUU Support section. If set to 0, GRUUs are
+      neither assigned nor recognized.</para>
+
+      <para><emphasis> Default value is 1 (enabled). </emphasis></para>
+
+      <example>
+        <title>Set <varname>gruu_enabled</varname> parameter</title>
+
+        <programlisting format="linespecific">...
+modparam("ims_registrar_scscf", "gruu_enabled", 0)
+...</programlisting>
+      </example>
+    </section>
+
+    <section>
+      <title>gruu_secret (string)</title>
+
+      <para>Secret the keys that build and check temporary GRUUs are derived
+      from. All S-CSCFs that share bindings through a database must use the
+      same value. If it is not set, a random secret is generated at startup,
+      and temporary GRUUs issued before a restart are no longer
+      valid.</para>
+
+      <para><emphasis> Default value is empty (random secret). </emphasis></para>
+
+      <example>
+        <title>Set <varname>gruu_secret</varname> parameter</title>
+
+        <programlisting format="linespecific">...
+modparam("ims_registrar_scscf", "gruu_secret", "a-long-random-string")
+...</programlisting>
+      </example>
+    </section>
+
+    <section>
+      <title>temp_gruu_domain (string)</title>
+
+      <para>Domain part of temporary GRUUs. Use it to make requests to a
+      temporary GRUU reach this S-CSCF directly. If not set, the domain of the
+      public user identity is used.</para>
+
+      <para><emphasis> Default value is empty (domain of the public
+      identity). </emphasis></para>
+
+      <example>
+        <title>Set <varname>temp_gruu_domain</varname> parameter</title>
+
+        <programlisting format="linespecific">...
+modparam("ims_registrar_scscf", "temp_gruu_domain", "scscf.ims.example.org")
+...</programlisting>
+      </example>
+    </section>
+
   </section>
 
   <section>
@@ -603,6 +715,11 @@ if (!impu_registered("location")) {
       will only return contacts that support the method of the request being
       processed (see allows header)</para>
 
+      <para>If the Request-URI is a GRUU (see the GRUU Support section), only
+      the bindings of the instance it targets are used. A temporary GRUU
+      that is not valid, or whose binding is no longer registered, gives
+      -1.</para>
+
       <para>Meaning of the parameters is as follows:</para>
 
       <para><itemizedlist>
@@ -645,6 +762,64 @@ switch ($retcode) {
         sl_send_reply("405", "Not Found");
         exit;
 };
+...
+</programlisting>
+      </example>
+    </section>
+
+    <section>
+      <title><function moreinfo="none">resolve_gruu(domain)</function></title>
+
+      <para>If the Request-URI is a temporary GRUU of a registered binding,
+      it is rewritten to the public GRUU of that binding, so the public user
+      identity can be taken from it. Call it before the terminating
+      processing of a request (for example before the terminating initial
+      filter criteria are matched), and call <function>lookup()</function>
+      afterwards as usual.</para>
+
+      <para>Meaning of the parameters is as follows:</para>
+
+      <para><itemizedlist>
+          <listitem>
+            <para><emphasis>domain</emphasis> - Logical domain within
+            registrar.</para>
+          </listitem>
+        </itemizedlist></para>
+
+      <para>Return codes:</para>
+
+      <para><itemizedlist>
+          <listitem>
+            <para><emphasis>1</emphasis> - The Request-URI is a public GRUU,
+            or a temporary GRUU that was rewritten to its public GRUU.</para>
+          </listitem>
+
+          <listitem>
+            <para>-1 - The Request-URI is not a GRUU.</para>
+          </listitem>
+
+          <listitem>
+            <para>-2 - The Request-URI is a temporary GRUU that is not valid
+            or whose binding is not registered (RFC 5627 asks for a 480
+            response then).</para>
+          </listitem>
+
+          <listitem>
+            <para>-3 - Error occurred internally during processing</para>
+          </listitem>
+        </itemizedlist></para>
+
+      <para>This function can be used from REQUEST_ROUTE, FAILURE_ROUTE</para>
+
+      <example>
+        <title><function>resolve_gruu</function> usage</title>
+
+        <programlisting format="linespecific">...
+resolve_gruu("location");
+if ($retcode == -2) {
+    sl_send_reply("480", "Temporarily Unavailable");
+    exit;
+}
 ...
 </programlisting>
       </example>
